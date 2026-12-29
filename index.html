@@ -61,7 +61,45 @@ function norm(s){return String(s||'').replace(/\s+/g,' ').trim()}
 function parseDate(t){let m=t.match(/\b(\d{1,2})[-/ ]([A-Za-z]{3}|\d{1,2})[-/ ](\d{4})\b/);if(!m)return'';let mo=/^\d+$/.test(m[2])?m[2].padStart(2,'0'):({jan:'01',feb:'02',mar:'03',apr:'04',may:'05',jun:'06',jul:'07',aug:'08',sep:'09',oct:'10',nov:'11',dec:'12'}[m[2].toLowerCase()]);return mo?m[3]+'-'+mo+'-'+m[1].padStart(2,'0'):''}
 function getLabel(text,label,nextLabels){let re=new RegExp(label+'\\s*[:#]?\\s*(.*?)\\s*(?='+nextLabels.join('|')+'|$)','i');let m=text.match(re);return m?norm(m[1]).replace(/^[-:]+/,''):''}
 async function extractPdf(file){if(!window.pdfjsLib)throw Error('PDF reader failed to load');pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';const doc=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;let pages=[],all='';for(let p=1;p<=doc.numPages;p++){const page=await doc.getPage(p),tc=await page.getTextContent();let items=tc.items.filter(x=>x.str&&x.str.trim()).map(x=>({text:norm(x.str),x:x.transform[4],y:x.transform[5]}));all+=' '+items.map(x=>x.text).join(' ');let lines=[];for(const it of items){let line=lines.find(l=>Math.abs(l.y-it.y)<2.5);if(!line){line={y:it.y,items:[]};lines.push(line)}line.items.push(it)}lines.sort((a,b)=>b.y-a.y);for(const l of lines)l.text=l.items.sort((a,b)=>a.x-b.x).map(x=>x.text).join(' ');pages.push(lines)}return{all:norm(all),pages}}
-function parseServices(pages){let out=[];for(const lines of pages){let headerIndex=lines.findIndex(l=>/test\s*name/i.test(l.text)&&/(amount|gross|net)/i.test(l.text));if(headerIndex<0)continue;for(const line of lines.slice(headerIndex+1)){let t=line.text;if(/transaction info|gross amount|discount amount|net amount|paid amount|due amount|remarks|total/i.test(t))break;let nums=[...t.matchAll(/(?:₹|Rs\.?\s*)?([\d,]+\.\d{2})/g)].map(m=>Number(m[1].replace(/,/g,'')));if(nums.length<1)continue;let name=t.replace(/(?:₹|Rs\.?\s*)?[\d,]+\.\d{2}/g,' ').replace(/^\s*\d+\s+/,'').replace(/\s+/g,' ').trim();if(name.length>2&&!/^(amount|discount|net amount)$/i.test(name))out.push({name,qty:1,amount:nums[0],discount:nums[1]||0})}}return out}
-$('file').addEventListener('change',async e=>{let f=e.target.files[0];if(!f)return;if(f.type!=='application/pdf'){status('Please select a PDF file.',true);return}if(f.size>20*1024*1024){status('File is larger than 20 MB. Please use a smaller PDF.',true);return}try{status('Reading PDF and analysing text layout…');const {all,pages}=await extractPdf(f);const find=re=>{let m=all.match(re);return m?norm(m[1]):''};let v=find(/Lab\s*Id\s*#?\s*([A-Z0-9-]+)/i);if(v)$('labId').value=v;v=find(/(?:PR\s*#|Patient\s*ID\s*:?\s*)([A-Z0-9-]+)/i);if(v)$('patientId').value=v;v=find(/Mobile\s*(?:#|No)?\s*:?\s*(\d{10})/i);if(v)$('mobile').value=v;v=find(/(?:First\s*Name|Patient\s*Name)\s*:?\s*([A-Z][A-Z .'-]{1,})/i);let last=find(/Last\s*Name\s*:?\s*([A-Z][A-Z .'-]{1,})/i);if(v)$('patient').value=norm(v+' '+last);v=find(/Age\s*:?\s*(\d+)\s*(?:Y|Years?)/i);if(v)$('age').value=v;v=find(/Visit\s*Date\s*:?\s*([^ ]+\s*[^ ]*)/i);let d=parseDate(v||all);if(d)$('date').value=d;if(/\bFemale\b/i.test(all))$('gender').value='Female';else if(/\bMale\b/i.test(all))$('gender').value='Male';v=find(/(?:Payment\s*Type|Payment\s*Mode)\s*:?\s*(Cash|Card|UPI|NEFT|Cheque)/i);if(v)$('mode').value=v.toUpperCase()==='UPI'?'UPI':v[0].toUpperCase()+v.slice(1).toLowerCase();let found=parseServices(pages);if(found.length){services=found;renderRows();status('Imported '+found.length+' suggested service row(s). Please verify the extracted values against the source PDF.')}else{status('PDF text imported, but service rows were not confidently detected. Add or correct rows manually.',true)}renderPreview()}catch(err){status('Could not read this PDF. It may be scanned or password-protected; enter details manually.',true)}});
+function parseServices(pages){
+ const out=[];
+ const moneyRe=/(?:₹|Rs\.?\s*)?([\d,]+\.\d{2})/g;
+ for(const lines of pages){
+  const headerIndex=lines.findIndex(l=>/test\s*(?:name|\/\s*profile)/i.test(l.text)&&/(gross\s*amt|amount|net)/i.test(l.text));
+  if(headerIndex<0)continue;
+  let current=null;
+  for(const line of lines.slice(headerIndex+1)){
+   let t=norm(line.text);
+   if(!t)continue;
+   if(/^(?:total|grand\s*total)\b/i.test(t)||/received\s*by/i.test(t)||/transaction\s*info/i.test(t))break;
+   const nums=[...t.matchAll(moneyRe)].map(m=>Number(m[1].replace(/,/g,'')));
+   if(nums.length>=3){
+    const first=t.search(/(?:₹|Rs\.?\s*)?[\d,]+\.\d{2}/);
+    let name=norm(t.slice(0,first)).replace(/^\s*\d+\s*/,'').replace(/[|,:;]+$/,'').trim();
+    if(name){
+     current={name,qty:1,amount:nums[0],discount:nums[1]||0};
+     out.push(current);
+    }
+   }else if(current && !/^(?:gross\s*amt|discount\s*amt|net\s*amount|test\s*\/\s*profile)/i.test(t)){
+    // Aster bill descriptions can wrap over several lines below the priced profile.
+    current.name=norm(current.name+' '+t);
+   }
+  }
+ }
+ return out;
+}
+$('file').addEventListener('change',async e=>{let f=e.target.files[0];if(!f)return;if(f.type!=='application/pdf'){status('Please select a PDF file.',true);return}if(f.size>20*1024*1024){status('File is larger than 20 MB. Please use a smaller PDF.',true);return}try{status('Reading PDF and analysing text layout…');const {all,pages}=await extractPdf(f);const find=re=>{let m=all.match(re);return m?norm(m[1]):''};let v=find(/Lab\s*Id\s*#?\s*:?\s*([A-Z0-9-]+)/i);if(v)$('labId').value=v;
+v=find(/(?:Invoice\s*No|PR\s*#)\s*:?\s*([A-Z0-9\/-]+)/i);if(v)$('sourceRef').value=v;
+v=find(/Patient\s*Id\s*:?\s*([A-Z0-9-]+)/i);if(v)$('patientId').value=v;
+v=find(/Mobile\s*(?:#|No)?\s*:?\s*(\d{10})/i);if(v)$('mobile').value=v;
+v=find(/Patient\s*Name\s*:?\s*(.*?)(?=\s+Age\s*:|\s+Patient\s*Id\s*:|\s+Gender\s*:|$)/i);if(v)$('patient').value=norm(v);
+v=find(/Age\s*:?\s*(\d+)\s*(?:Y|Years?)/i);if(v)$('age').value=v;
+v=find(/Date\s*:?\s*(\d{1,2}[-/ ](?:[A-Za-z]{3}|\d{1,2})[-/ ]\d{4})/i);let d=parseDate(v||all);if(d)$('date').value=d;
+if(/\bFemale\b/i.test(all))$('gender').value='Female';else if(/\bMale\b/i.test(all))$('gender').value='Male';
+v=find(/Pay\s*Mode\s*:?\s*(Cash|Card|UPI|NEFT|Cheque)/i)||find(/Payment\s*(?:Type|Mode)\s*:?\s*(Cash|Card|UPI|NEFT|Cheque)/i);if(v)$('mode').value=v.toUpperCase()==='UPI'?'UPI':v[0].toUpperCase()+v.slice(1).toLowerCase();
+v=find(/Received\s*By\s+([A-Z0-9-]+)/i);if(v)$('receivedBy').value=v;
+v=find(/Rec\.?\s*Amt\s+([\d,]+\.\d{2})/i)||find(/Amount\s*Received\s*:?\s*([\d,]+\.\d{2})/i);if(v)$('paid').value=String(Number(v.replace(/,/g,'')));
+v=find(/Received\s*on\s+(\d{1,2}[-/ ](?:[A-Za-z]{3}|\d{1,2})[-/ ]\d{4})/i);if(v){let pd=parseDate(v);if(pd)$('paidDate').value=pd}
+let found=parseServices(pages);if(found.length){services=found;renderRows();$('gross').dataset.touched='';$('discount').dataset.touched='';let total=find(/Grand\s*Total\s*:?\s*([\d,]+\.\d{2})/i);if(total){$('gross').value=String(Number(total.replace(/,/g,'')));$('gross').dataset.touched='1'}let disc=find(/Discount\s*Amt\s+([\d,]+\.\d{2})/i);if(disc){$('discount').value=String(Number(disc.replace(/,/g,'')));$('discount').dataset.touched='1'}status('Imported '+found.length+' service row(s), including wrapped test details. Verify every field and amount against the original PDF.')}else{status('Patient and bill details imported, but service rows were not confidently detected. Please review the PDF and add the tests manually.',true)}renderPreview()}catch(err){status('Could not read this PDF. It may be scanned or password-protected; enter details manually.',true)}});
 addService();renderPreview();
 </script></body></html>
